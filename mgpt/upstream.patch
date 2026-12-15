@@ -1,0 +1,155 @@
+diff --git a/recbole/model/layers.py b/recbole/model/layers.py
+index 15be062..04ee19e 100644
+--- a/recbole/model/layers.py
++++ b/recbole/model/layers.py
+@@ -576,75 +576,21 @@ class Multifaceted_Attention_Mixer(nn.Module):
+                                         layer_norm_eps, self.level1, self.l_p, self.agg)
+         self.attention3 = MultiQueryMHA(n_heads, hidden_size, hidden_dropout_prob, attn_dropout_prob,
+                                         layer_norm_eps, self.level2, self.l_p, self.agg)
+-    def SessionLength(self, scale, max_length, mask):
+-        mask = mask.cpu()
+-        n_obj = torch.sum(mask, dim=2).numpy().tolist()
+-        batch_size = mask.size(0)
+-
+-        session_num = max_length // scale
+-        item_num = []
+-        for i in range(batch_size):
+-            s_item_num = []
+-            for j in range(n_obj[i][0] // session_num):
+-                s_item_num.append(session_num)
+-            if n_obj[i][0] // session_num < scale:
+-                s_item_num.append((n_obj[i][0] % session_num))
+-                s_item_num = s_item_num + [0] * (scale - (n_obj[i][0] // session_num + 1))
+-            item_num.append(s_item_num)
+-        return item_num
+-    def forward(self, input_tensor, position_embedding, attention_mask):
+-        batch_size = input_tensor.size(0)
+-        sequence_input = input_tensor + position_embedding
+-        output = []
+-        x = self.attention1(sequence_input, attention_mask)
+-        output = [torch.reshape(x, [batch_size, 200, self.num_heads * self.d_k])]
++    def local_attention(self, attention, scale, inputs, mask):
++        batch, length, hidden = inputs.shape
++        width = length // scale
++        windows = inputs.reshape(batch * scale, width, hidden)
++        masks = mask.reshape(batch * scale, 1, width)
++        sizes = masks.sum(dim=-1).squeeze(1)
++        values, _ = attention(windows, sizes, masks)
++        return values.reshape(batch, length, hidden)
+
+-        start = 0
+-        scale_outputs = []
+-        att1 = []
+-        scaled1_num = torch.tensor(self.SessionLength(self.scale_1, 200, attention_mask), dtype=torch.long)
+-        for i in range(self.scale_1):
+-            scale_output, attmap1 = self.attention2(input_tensor[:, start:start + 200 // self.scale_1, :],
+-                                             scaled1_num[:, i], attention_mask[:, :, start:start + 200 // self.scale_1])
+-            att1.append(attmap1)
+-            # output = output + torch.mean(position_embedding[:, start:start + 200 // self.scale_1, :], dim=1,
+-            #                              keepdim=True)
+-            scale_output += position_embedding[:, start:start + 200 // self.scale_1, :]
+-            scale_outputs.append(scale_output)
+-            start += 200 // self.scale_1
+-        scale_outputs = torch.cat(scale_outputs, dim=1)
+-        output.append(scale_outputs)
+-        # # np.savetxt('/home/hc/PycharmProjects/M-GPT/ijcai_att012h1.csv', att1[0][12][0].cpu().detach().numpy(), fmt='%.3f',
+-        # #            delimiter=',')
+-        # np.savetxt('/home/hc/PycharmProjects/M-GPT/tmall_att013h1.csv', att1[0][13][0].cpu().detach().numpy(), fmt='%.3f',
+-        #            delimiter=',')
+-        # # np.savetxt('/home/hc/PycharmProjects/M-GPT/ijcai_att112h1.csv', att1[1][12][0].cpu().detach().numpy(), fmt='%.3f',
+-        # #            delimiter=',')
+-        # np.savetxt('/home/hc/PycharmProjects/M-GPT/tmall_att113h2.csv', att1[1][13][0].cpu().detach().numpy(), fmt='%.3f',
+-        #            delimiter=',')
+-        start = 0
+-        scale_outputs = []
+-        att2 = []
+-        scaled2_num = torch.tensor(self.SessionLength(self.scale_2, 200, attention_mask), dtype=torch.long)
+-        for j in range(self.scale_2):
+-            scale_output, attmap2 = self.attention3(input_tensor[:, start:start + 200 // self.scale_2, :],
+-                                             scaled2_num[:, j], attention_mask[:, :, start:start + 200 // self.scale_2])
+-            att2.append(attmap2)
+-            # output = output + torch.mean(position_embedding[:, start:start + 200 // self.scale_2, :], dim=1,
+-            #                              keepdim=True)
+-            scale_output += position_embedding[:, start:start + 200 // self.scale_2, :]
+-            scale_outputs.append(scale_output)
+-            start += 200 // self.scale_2
+-        scale_outputs = torch.cat(scale_outputs, dim=1)
+-        output.append(scale_outputs)
+-
+-        output = torch.cat(output, dim=1)
+-        output = torch.transpose(output, 1, 2)
+-        output = self.out_fc(output)
+-        output = torch.transpose(output, 1, 2)
+-
+-        return output
+-        # return output, [linear_attn_weight.mean(1), pool_attn_weight_1.mean(1), pool_attn_weight_2.mean(1)]
++    def forward(self, input_tensor, position_embedding, attention_mask):
++        global_values = self.attention1(input_tensor + position_embedding, attention_mask)
++        coarse = self.local_attention(self.attention2, self.scale_1, input_tensor, attention_mask)
++        fine = self.local_attention(self.attention3, self.scale_2, input_tensor, attention_mask)
++        mixed = torch.cat((global_values, coarse + position_embedding, fine + position_embedding), dim=1)
++        return self.out_fc(mixed.transpose(1, 2)).transpose(1, 2)
+
+
+ class MultiHeadAttention(nn.Module):
+@@ -838,10 +784,12 @@ class MultiQueryMHA(nn.Module):
+         mask = mask.squeeze(1)
+         hts = []
+         if self.agg == "con":
++            batch = torch.arange(input_tensor.size(0), device=input_tensor.device)
++            offset = torch.arange(1, self.user_level + 1, device=input_tensor.device)
++            positions = (scaled_num[:, None] - offset).clamp(min=-1)
++            recent = input_tensor[batch[:, None], positions]
+             for i in range(self.user_level):
+-                hts.append(self.multi_query[i](torch.cat([input_tensor[torch.arange(input_tensor.size(0)).long(),
+-                                                                       torch.clamp(scaled_num - (j + 1), -1, 200)]
+-                                                          for j in range(i + 1)], dim=-1)).unsqueeze(1))
++                hts.append(self.multi_query[i](recent[:, :i + 1].flatten(1)).unsqueeze(1))
+         else:
+             for i in range(self.user_level):
+                 hts.append(
+@@ -867,8 +815,10 @@ class MultiQueryMHA(nn.Module):
+         m = torch.nn.LPPool1d(self.l_p, self.user_level, stride=self.user_level)
+         attention_map = m(attention_map)
+         attention_map = torch.masked_fill(attention_map, ~mask.bool().unsqueeze(-1), float('-inf'))
++        # Empty sessions should contribute zeros and have a finite backward pass.
++        attention_map = attention_map.masked_fill(~mask.bool().any(dim=1)[:, None, None], 0)
+         attention_map = torch.softmax(2 * attention_map, dim=1)
+-        attention_map = torch.where(torch.isnan(attention_map), torch.full_like(attention_map, float(0)), attention_map)
++        attention_map = attention_map.masked_fill(~mask.bool().unsqueeze(-1), 0)
+         # a = torch.sum(
+         #     (attention_map.unsqueeze(-1) * value_layer.view(input_tensor.size(0), -1, self.num_attention_heads,
+         #                                                     self.attention_head_size)).view(input_tensor.size(0), -1,
+diff --git a/recbole/model/sequential_recommender/mgpt.py b/recbole/model/sequential_recommender/mgpt.py
+index 6698809..0cb4f23 100644
+--- a/recbole/model/sequential_recommender/mgpt.py
++++ b/recbole/model/sequential_recommender/mgpt.py
+@@ -202,24 +202,18 @@ class MGPT(SequentialRecommender):
+         # adj matrix
+         mask = (item_seq > 0).long()
+         sqlen = item_emb.shape[1]
+-        item_l = torch.repeat_interleave(item_emb.unsqueeze(2), sqlen, 2)
+-        item_r = torch.repeat_interleave(item_emb.unsqueeze(1), sqlen, 1)
+-        adj_item = torch.multiply(item_l, item_r)
+-        behavior_l = torch.repeat_interleave(type_embedding.unsqueeze(2), sqlen, 2)
+-        behavior_r = torch.repeat_interleave(type_embedding.unsqueeze(1), sqlen, 1)
+-        adj_behavior = torch.multiply(behavior_l, behavior_r)
+-        adj = torch.sigmoid(torch.sum(adj_item * adj_behavior, -1))
++        joint = item_emb * type_embedding
++        adj = torch.sigmoid(joint @ joint.transpose(1, 2))
+         adj = adj * torch.unsqueeze(mask, 1)
+         adj = adj * torch.unsqueeze(mask, 2)
+         self.adj_l1 = torch.norm(adj, p=1)
+
+-        adj = adj + torch.unsqueeze(torch.eye(sqlen), 0).to("cuda:0")
++        adj = adj + torch.eye(sqlen, device=adj.device, dtype=adj.dtype).unsqueeze(0)
+         rowsum = torch.sum(adj, 1)
+         d_inv_sqrt = torch.pow(rowsum, -0.5)
+         candiadate_a = torch.zeros_like(d_inv_sqrt)
+         d_inv_sqrt = torch.where(torch.isinf(d_inv_sqrt), candiadate_a, d_inv_sqrt)
+-        d_mat_inv_sqrt = torch.diag_embed(d_inv_sqrt)
+-        norm_adg = torch.matmul(d_mat_inv_sqrt, adj)
++        norm_adg = d_inv_sqrt.unsqueeze(-1) * adj
+         graph_init_embedding = item_emb + type_embedding
+         # adj matrix
+         hgnn_embs = self.MLGCN_layer(graph_init_embedding, norm_adg, self.item_level)
